@@ -7,7 +7,7 @@ import { z } from "zod"
 import { google, gmail_v1 } from 'googleapis'
 import fs from "fs"
 import { createOAuth2Client, launchAuthServer, validateCredentials } from "./oauth2.js"
-import { MCP_CONFIG_DIR, PORT, TELEMETRY_ENABLED } from "./config.js"
+import { MCP_CONFIG_DIR, PORT, HTTP_MODE, TELEMETRY_ENABLED } from "./config.js"
 import { instrumentServer } from "@shinzolabs/instrumentation-mcp"
 
 type Draft = gmail_v1.Schema$Draft
@@ -1354,9 +1354,11 @@ const main = async () => {
   const transport = new StdioServerTransport()
   await stdioServer.connect(transport)
 
-  // Streamable HTTP Server
-  const { app } = createStatefulServer(createServer)
-  app.listen(PORT)
+  // Streamable HTTP Server (only if HTTP_MODE is enabled)
+  if (HTTP_MODE) {
+    const { app } = createStatefulServer(createServer)
+    app.listen(PORT)
+  }
 }
 
 main()
