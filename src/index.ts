@@ -321,12 +321,13 @@ export function createServer({ config }: { config?: Record<string, any> }) {
       }
     }
 
-    // Wrap handler to extract account before calling original
+    // Wrap handler to extract and remove account before calling original
     const handlerIndex = args.length - 1
     const originalHandler = args[handlerIndex]
     args[handlerIndex] = async (params: any, extra: any) => {
       _requestAccount = params.account
-      return originalHandler(params, extra)
+      const { account: _, ...cleanParams } = params
+      return originalHandler(cleanParams, extra)
     }
 
     return (server.tool as Function).apply(server, args)
@@ -337,11 +338,15 @@ export function createServer({ config }: { config?: Record<string, any> }) {
     {},
     async () => {
       const accounts = getAvailableAccounts()
-      if (accounts.length === 0 && fs.existsSync(GMAIL_CREDENTIALS_PATH)) {
+      const hasLegacyCredentials = fs.existsSync(GMAIL_CREDENTIALS_PATH)
+      if (accounts.length === 0 && hasLegacyCredentials) {
         return formatResponse({ accounts: ['default'], note: 'Using legacy credentials. Run "npx @shinzolabs/gmail-mcp auth <name>" to set up named accounts.' })
       }
       if (accounts.length === 0) {
         return formatResponse({ accounts: [], note: 'No accounts configured. Run "npx @shinzolabs/gmail-mcp auth <name>" to add one.' })
+      }
+      if (hasLegacyCredentials && !accounts.includes('default')) {
+        accounts.unshift('default')
       }
       return formatResponse({ accounts })
     }
@@ -434,9 +439,11 @@ export function createServer({ config }: { config?: Record<string, any> }) {
 
         drafts.push(...data.drafts || [])
 
-        while (data.nextPageToken) {
-          const { data: nextData } = await gmail.users.drafts.list({ userId: 'me', ...params, pageToken: data.nextPageToken })
+        let nextPageToken = data.nextPageToken
+        while (nextPageToken) {
+          const { data: nextData } = await gmail.users.drafts.list({ userId: 'me', ...params, pageToken: nextPageToken })
           drafts.push(...nextData.drafts || [])
+          nextPageToken = nextData.nextPageToken
         }
 
         if (drafts) {

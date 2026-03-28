@@ -43,9 +43,9 @@ const getFileBasedCredentials = (credentialsPath: string = GMAIL_CREDENTIALS_PAT
 
 export const createOAuth2Client = (queryConfig?: Record<string, any>, credentialsPath?: string) => {
   try {
-    let credentials = getEnvBasedCredentials(queryConfig)
-
-    if (!credentials) credentials = getFileBasedCredentials(credentialsPath)
+    let credentials = credentialsPath
+      ? getFileBasedCredentials(credentialsPath) || getEnvBasedCredentials(queryConfig)
+      : getEnvBasedCredentials(queryConfig) || getFileBasedCredentials(credentialsPath)
 
     const oauth2Client = new OAuth2Client({
       clientId: credentials?.clientId,
@@ -114,9 +114,10 @@ export const validateCredentials = async (oauth2Client: OAuth2Client, credential
     if (!credentials.refresh_token) return false
 
     const { credentials: tokens } = await oauth2Client.refreshAccessToken()
-    oauth2Client.setCredentials(tokens)
+    const mergedTokens = { ...credentials, ...tokens }
+    oauth2Client.setCredentials(mergedTokens)
 
-    fs.writeFileSync(credentialsPath, JSON.stringify(tokens, null, 2))
+    fs.writeFileSync(credentialsPath, JSON.stringify(mergedTokens, null, 2))
     return true
   } catch (error: any) {
     return false
