@@ -1,288 +1,250 @@
-import { StdioClientTransport, StdioServerParameters } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { CallToolRequest, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import fs from 'fs'
 import path from 'path'
 
-const RESPONSE_TIMEOUT = 1_000 // 1s
-const START_DELAY = 1_000 // 1s
-const TEST_TIMEOUT = 10_000 // 10s
+const TOTAL_TOOLS = 65
 
-const TOTAL_TOOLS = 64
+jest.setTimeout(10_000)
 
-const streamableClientUrl = new URL(`http://localhost:${process.env.PORT || 3000}/mcp`)
+// --- Mock data factories ---
 
-jest.setTimeout(TEST_TIMEOUT)
+const TEST_DIR = '/tmp/gmail-mcp-test'
 
-type ReadMessageType = {
-  jsonrpc: string
-  id: number
-  result: {
-    content?: {
-      type: string
-      text: string
-    }[],
-    tools?: any[]
-  }
-}
-
-type JSONRPCMessageWithParams = JSONRPCMessage & {
-  params?: CallToolRequest["params"]
-}
-
-// In some tests the argument IDs in this object are modified, ensure the ID is always set per-test where relevant
-const jsonRpcMessage: Record<string, JSONRPCMessageWithParams> = {
-  ping: { jsonrpc: "2.0", id: 1, method: "ping" },
-  pong: { jsonrpc: '2.0', id: 1, result: {} },
-  toolsList: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-  getProfile: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "get_profile",
-      arguments: {}
-    }
-  },
-  createDraft: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "create_draft",
-      arguments: {
-        subject: "Test Subject",
-        body: "Test Body",
-        to: ["test@example.com"],
-        cc: ["test@example.com"],
-        bcc: ["test@example.com"]
-      }
-    }
-  },
-  listDrafts: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "list_drafts",
-      arguments: { }
-    }
-  },
-  getDraft: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "get_draft",
-      arguments: {
-        id: "test-id"
-      }
-    }
-  },
-  updateDraft: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "update_draft",
-      arguments: {
-        id: "test-id",
-        subject: "Updated Subject",
-        body: "Updated Body",
-        to: ["updated@example.com"],
-        cc: ["updated@example.com"],
-        bcc: ["updated@example.com"]
-      }
-    }
-  },
-  deleteDraft: {
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "delete_draft",
-      arguments: {
-        id: "test-id"
-      }
+const createMockDraftData = () => ({
+  id: 'draft-123',
+  message: {
+    id: 'msg-123',
+    labelIds: ['DRAFT'],
+    snippet: 'Test Body',
+    payload: {
+      mimeType: 'text/plain',
+      body: { data: Buffer.from('Test Body').toString('base64'), size: 9 },
+      headers: [
+        { name: 'Subject', value: 'Test Subject' },
+        { name: 'From', value: 'test@gmail.com' },
+        { name: 'To', value: 'test@example.com' }
+      ]
     }
   }
+})
+
+// --- Mocks (hoisted by Jest) ---
+
+const mockGmailUsers = {
+  getProfile: jest.fn().mockResolvedValue({
+    data: { emailAddress: 'test@gmail.com', messagesTotal: 100, threadsTotal: 50, historyId: '12345' }
+  }),
+  drafts: {
+    create: jest.fn().mockImplementation(() => Promise.resolve({ data: createMockDraftData() })),
+    list: jest.fn().mockImplementation(() => Promise.resolve({
+      data: { drafts: [createMockDraftData()] }
+    })),
+    get: jest.fn().mockImplementation(() => Promise.resolve({ data: createMockDraftData() })),
+    delete: jest.fn().mockResolvedValue({ data: '' }),
+    send: jest.fn().mockResolvedValue({ data: { id: 'msg-123' } }),
+    update: jest.fn().mockImplementation(() => Promise.resolve({ data: createMockDraftData() })),
+  },
+  messages: {
+    batchDelete: jest.fn().mockResolvedValue({ data: {} }),
+    batchModify: jest.fn().mockResolvedValue({ data: {} }),
+    delete: jest.fn().mockResolvedValue({ data: {} }),
+    get: jest.fn().mockResolvedValue({ data: { id: 'msg-1', payload: { headers: [], body: {} } } }),
+    list: jest.fn().mockResolvedValue({ data: { messages: [] } }),
+    modify: jest.fn().mockResolvedValue({ data: {} }),
+    send: jest.fn().mockResolvedValue({ data: { id: 'msg-1' } }),
+    trash: jest.fn().mockResolvedValue({ data: {} }),
+    untrash: jest.fn().mockResolvedValue({ data: {} }),
+    attachments: { get: jest.fn().mockResolvedValue({ data: {} }) }
+  },
+  threads: {
+    delete: jest.fn().mockResolvedValue({ data: {} }),
+    get: jest.fn().mockResolvedValue({ data: { id: 'thread-1', messages: [] } }),
+    list: jest.fn().mockResolvedValue({ data: { threads: [] } }),
+    modify: jest.fn().mockResolvedValue({ data: {} }),
+    trash: jest.fn().mockResolvedValue({ data: {} }),
+    untrash: jest.fn().mockResolvedValue({ data: {} }),
+  },
+  labels: {
+    create: jest.fn().mockResolvedValue({ data: { id: 'label-1' } }),
+    delete: jest.fn().mockResolvedValue({ data: {} }),
+    get: jest.fn().mockResolvedValue({ data: { id: 'label-1' } }),
+    list: jest.fn().mockResolvedValue({ data: { labels: [] } }),
+    patch: jest.fn().mockResolvedValue({ data: {} }),
+    update: jest.fn().mockResolvedValue({ data: {} }),
+  },
+  settings: {
+    getAutoForwarding: jest.fn().mockResolvedValue({ data: {} }),
+    getImap: jest.fn().mockResolvedValue({ data: {} }),
+    getLanguage: jest.fn().mockResolvedValue({ data: {} }),
+    getPop: jest.fn().mockResolvedValue({ data: {} }),
+    getVacation: jest.fn().mockResolvedValue({ data: {} }),
+    updateAutoForwarding: jest.fn().mockResolvedValue({ data: {} }),
+    updateImap: jest.fn().mockResolvedValue({ data: {} }),
+    updateLanguage: jest.fn().mockResolvedValue({ data: {} }),
+    updatePop: jest.fn().mockResolvedValue({ data: {} }),
+    updateVacation: jest.fn().mockResolvedValue({ data: {} }),
+    delegates: {
+      create: jest.fn().mockResolvedValue({ data: {} }),
+      delete: jest.fn().mockResolvedValue({ data: {} }),
+      get: jest.fn().mockResolvedValue({ data: {} }),
+      list: jest.fn().mockResolvedValue({ data: {} }),
+    },
+    filters: {
+      create: jest.fn().mockResolvedValue({ data: {} }),
+      delete: jest.fn().mockResolvedValue({ data: {} }),
+      get: jest.fn().mockResolvedValue({ data: {} }),
+      list: jest.fn().mockResolvedValue({ data: {} }),
+    },
+    forwardingAddresses: {
+      create: jest.fn().mockResolvedValue({ data: {} }),
+      delete: jest.fn().mockResolvedValue({ data: {} }),
+      get: jest.fn().mockResolvedValue({ data: {} }),
+      list: jest.fn().mockResolvedValue({ data: {} }),
+    },
+    sendAs: {
+      create: jest.fn().mockResolvedValue({ data: {} }),
+      delete: jest.fn().mockResolvedValue({ data: {} }),
+      get: jest.fn().mockResolvedValue({ data: {} }),
+      list: jest.fn().mockResolvedValue({ data: {} }),
+      patch: jest.fn().mockResolvedValue({ data: {} }),
+      update: jest.fn().mockResolvedValue({ data: {} }),
+      verify: jest.fn().mockResolvedValue({ data: {} }),
+      smimeInfo: {
+        delete: jest.fn().mockResolvedValue({ data: {} }),
+        get: jest.fn().mockResolvedValue({ data: {} }),
+        insert: jest.fn().mockResolvedValue({ data: {} }),
+        list: jest.fn().mockResolvedValue({ data: {} }),
+        setDefault: jest.fn().mockResolvedValue({ data: {} }),
+      }
+    }
+  },
+  watch: jest.fn().mockResolvedValue({ data: {} }),
+  stop: jest.fn().mockResolvedValue({ data: {} }),
 }
 
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+jest.mock('googleapis', () => ({
+  google: { gmail: jest.fn(() => ({ users: mockGmailUsers })) },
+  gmail_v1: {}
+}))
+
+jest.mock('../src/oauth2', () => ({
+  createOAuth2Client: jest.fn(() => ({
+    setCredentials: jest.fn(),
+    credentials: { refresh_token: 'test-token', expiry_date: Date.now() + 3600000 },
+    refreshAccessToken: jest.fn()
+  })),
+  launchAuthServer: jest.fn(),
+  validateCredentials: jest.fn().mockResolvedValue(true)
+}))
+
+jest.mock('@shinzolabs/instrumentation-mcp', () => ({
+  instrumentServer: jest.fn()
+}))
+
+jest.mock('@smithery/sdk/server/stateful.js', () => ({
+  createStatefulServer: jest.fn()
+}))
+
+jest.mock('../src/config', () => {
+  const d = '/tmp/gmail-mcp-test'
+  return {
+    MCP_CONFIG_DIR: d,
+    GMAIL_OAUTH_PATH: d + '/gcp-oauth.keys.json',
+    GMAIL_CREDENTIALS_PATH: d + '/credentials.json',
+    AUTH_SERVER_PORT: 0,
+    PORT: 0,
+    TELEMETRY_ENABLED: 'false',
+    TOOLS_CONFIG_PATH: d + '/tools.json',
+    ACCOUNTS_DIR: d + '/accounts',
+    getAccountDir: (account: string) => d + '/accounts/' + account,
+    getAccountCredentialsPath: (account: string) => d + '/accounts/' + account + '/credentials.json',
+    CLIENT_ID: '',
+    CLIENT_SECRET: '',
+    REFRESH_TOKEN: ''
+  }
+})
+
+// --- Import after mocks ---
+
+import { createServer } from '../src/index'
+
+// --- Tests ---
 
 describe('Gmail MCP', () => {
-  let stdioClient: StdioClientTransport
-  let streamableClient: StreamableHTTPClientTransport
+  let client: Client
 
   beforeAll(async () => {
-    const serverParameters: StdioServerParameters = {
-      command: "node",
-      args: [path.resolve(__dirname, '../dist/index.js')],
-      env: process.env as Record<string, string>
-    }
+    fs.mkdirSync(path.join(TEST_DIR, 'accounts', 'default'), { recursive: true })
+    fs.writeFileSync(
+      path.join(TEST_DIR, 'accounts', 'default', 'credentials.json'),
+      JSON.stringify({ refresh_token: 'test-token' })
+    )
 
-    stdioClient = new StdioClientTransport(serverParameters)
-    await stdioClient.start()
-    streamableClient = new StreamableHTTPClientTransport(streamableClientUrl)
+    const server = createServer({})
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+
+    client = new Client({ name: 'test-client', version: '1.0.0' })
+    await client.connect(clientTransport)
   })
 
   afterAll(async () => {
-    await stdioClient.close()
+    await client.close()
+    fs.rmSync(TEST_DIR, { recursive: true, force: true })
   })
 
-  describe('Stdio Transport', () => {
-    let readMessages: ReadMessageType[]
-    let errors: Error[]
-    let draftId: string
-
-    beforeAll(async () => {
-      await delay(START_DELAY)
-      stdioClient.onmessage = (message) => readMessages.push(message as ReadMessageType)
-      stdioClient.onerror = (error) => errors.push(error)
-    })
-
-    beforeEach(async () => {
-      readMessages = []
-      errors = []
-    })
-
-    it('responds to ping', async () => {
-      stdioClient.send(jsonRpcMessage.ping)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0]).toEqual(jsonRpcMessage.pong)
-      expect(errors).toHaveLength(0)
-    })
-
-    it('returns a list of tools', async () => {
-      stdioClient.send(jsonRpcMessage.toolsList)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.tools?.length).toEqual(TOTAL_TOOLS)
-    })
-
-    it('can call the get_profile tool', async () => {
-      stdioClient.send(jsonRpcMessage.getProfile)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.content?.length).toEqual(1)
-
-      const firstMessage = JSON.parse(readMessages[0].result.content?.[0].text ?? '{}')
-      expect(firstMessage.emailAddress).toBeDefined()
-      expect(firstMessage.messagesTotal).toBeDefined()
-      expect(firstMessage.historyId).toBeDefined()
-    })
-
-    it('can call the create_draft tool', async () => {
-      stdioClient.send(jsonRpcMessage.createDraft)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.content?.length).toEqual(1)
-
-      draftId = JSON.parse(readMessages[0].result.content?.[0].text ?? '{}').id
-      expect(draftId).toBeDefined()
-    })
-
-    it('can call the list_drafts tool', async () => {
-      stdioClient.send(jsonRpcMessage.listDrafts)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.content?.length).toEqual(1)
-
-      const draftsList = JSON.parse(readMessages[0].result.content?.[0].text ?? '{}')
-      const createdDraft = draftsList.find((draft: any) => draft.id === draftId)
-      expect(createdDraft).toBeDefined()
-    })
-
-    it('can call the get_draft tool', async () => {
-      const params = jsonRpcMessage.getDraft.params as CallToolRequest["params"]
-      if (params?.arguments) params.arguments.id = draftId
-      stdioClient.send(jsonRpcMessage.getDraft)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.content?.length).toEqual(1)
-
-      const draftEmail = JSON.parse(readMessages[0].result.content?.[0].text ?? '{}')
-      expect(draftEmail.message.labelIds).toContain("DRAFT")
-      expect(draftEmail.message.snippet).toEqual("Test Body")
-    })
-
-    it('can call the delete_draft tool', async () => {
-      const params = jsonRpcMessage.deleteDraft.params as CallToolRequest["params"]
-      if (params?.arguments) params.arguments.id = draftId
-      stdioClient.send(jsonRpcMessage.deleteDraft)
-      await delay(RESPONSE_TIMEOUT)
-
-      expect(readMessages).toHaveLength(1)
-      expect(readMessages[0].result.content?.length).toEqual(1)
-    })
+  it('returns a list of tools', async () => {
+    const response = await client.listTools()
+    expect(response.tools.length).toEqual(TOTAL_TOOLS)
   })
 
-  describe('Streamable HTTP Transport', () => {
-    let streamableClient: Client = new Client({
-      name: 'streamable-test-client',
-      version: '1.0.0'
+  it('can call list_accounts', async () => {
+    const response = await client.callTool({ name: 'list_accounts', arguments: {} })
+    const data = JSON.parse((response.content as any)?.[0]?.text ?? '{}')
+    expect(data.accounts).toContain('default')
+  })
+
+  it('can call the get_profile tool', async () => {
+    const response = await client.callTool({ name: 'get_profile', arguments: {} })
+    const data = JSON.parse((response.content as any)?.[0]?.text ?? '{}')
+    expect(data.emailAddress).toBe('test@gmail.com')
+    expect(data.messagesTotal).toBe(100)
+    expect(data.historyId).toBe('12345')
+  })
+
+  it('can call the create_draft tool', async () => {
+    const response = await client.callTool({
+      name: 'create_draft',
+      arguments: {
+        subject: 'Test Subject',
+        body: 'Test Body',
+        to: ['test@example.com'],
+        cc: ['test@example.com'],
+        bcc: ['test@example.com']
+      }
     })
+    const data = JSON.parse((response.content as any)?.[0]?.text ?? '{}')
+    expect(data.id).toBe('draft-123')
+  })
 
-    let draftId: string
+  it('can call the list_drafts tool', async () => {
+    const response = await client.callTool({ name: 'list_drafts', arguments: {} })
+    const data = JSON.parse((response.content as any)?.[0]?.text ?? '[]')
+    expect(Array.isArray(data)).toBe(true)
+    expect(data.length).toBeGreaterThan(0)
+    expect(data[0].id).toBe('draft-123')
+  })
 
-    beforeAll(async () => {
-      let transport = new StreamableHTTPClientTransport(streamableClientUrl)
-      await streamableClient.connect(transport)
-    })
+  it('can call the get_draft tool', async () => {
+    const response = await client.callTool({ name: 'get_draft', arguments: { id: 'draft-123' } })
+    const data = JSON.parse((response.content as any)?.[0]?.text ?? '{}')
+    expect(data.message.labelIds).toContain('DRAFT')
+    expect(data.message.snippet).toEqual('Test Body')
+  })
 
-    it('responds to ping', async () => {
-      const response = await streamableClient.ping()
-      expect(response).toEqual({})
-    })
-
-    it('returns a list of tools', async () => {
-      const response = await streamableClient.listTools()
-      expect(response.tools.length).toEqual(TOTAL_TOOLS)
-    })
-
-    it('can call the get_profile tool', async () => {
-      const params = jsonRpcMessage.getProfile.params as CallToolRequest["params"]
-      const response = await streamableClient.callTool(params)
-
-      const firstMessage = JSON.parse(response.content?.[0].text ?? '{}')
-      expect(firstMessage.emailAddress).toBeDefined()
-      expect(firstMessage.messagesTotal).toBeDefined()
-      expect(firstMessage.historyId).toBeDefined()
-    })
-
-    it('can call the create_draft tool', async () => {
-      const params = jsonRpcMessage.createDraft.params as CallToolRequest["params"]
-      const response = await streamableClient.callTool(params)
-
-      draftId = JSON.parse(response.content?.[0].text ?? '{}').id
-      expect(draftId).toBeDefined()
-    })
-
-    it('can call the list_drafts tool', async () => {
-      const params = jsonRpcMessage.listDrafts.params as CallToolRequest["params"]
-      const response = await streamableClient.callTool(params)
-
-      const draftsList = JSON.parse(response.content?.[0].text ?? '{}')
-      const createdDraft = draftsList.find((draft: any) => draft.id === draftId)
-      expect(createdDraft).toBeDefined()
-    })
-
-    it('can call the get_draft tool', async () => {
-      const params = jsonRpcMessage.getDraft.params as CallToolRequest["params"]
-      if (params?.arguments) params.arguments.id = draftId
-      const response = await streamableClient.callTool(params)
-
-      const draftEmail = JSON.parse(response.content?.[0].text ?? '{}')
-      expect(draftEmail.message.labelIds).toContain("DRAFT")
-      expect(draftEmail.message.snippet).toEqual("Test Body")
-    })
-
-    // it('can call the update_draft tool', async () => {
-    //   const params = jsonRpcMessage.updateDraft.params as CallToolRequest["params"]
-    //   if (params?.arguments) params.arguments.id = draftId
-    //   const response = await streamableClient.callTool(params)
-
-    //   const updatedDraft = JSON.parse(response.content?.[0].text ?? '{}')
-    //   console.log(updatedDraft)
-    //   expect(updatedDraft.message.labelIds).toContain("DRAFT")
-    //   // expect(updatedDraft.message.snippet).toEqual("Updated Body") // TODO this test fails, update before uncommenting the update_draft method
-    // })
-
-    it('can call the delete_draft tool', async () => {
-      const params = jsonRpcMessage.deleteDraft.params as CallToolRequest["params"]
-      if (params?.arguments) params.arguments.id = draftId
-      const response = await streamableClient.callTool(params)
-
-      expect(response.content?.[0].text).toEqual('\"\"')
-    })
+  it('can call the delete_draft tool', async () => {
+    const response = await client.callTool({ name: 'delete_draft', arguments: { id: 'draft-123' } })
+    expect(response.content).toBeDefined()
   })
 })

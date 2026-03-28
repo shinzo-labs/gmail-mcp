@@ -286,7 +286,7 @@ function loadToolsConfig(): Record<string, boolean> {
   }
 }
 
-function createServer({ config }: { config?: Record<string, any> }) {
+export function createServer({ config }: { config?: Record<string, any> }) {
   const serverInfo = {
     name: "Gmail-MCP",
     version: "1.7.4",
@@ -1454,4 +1454,6 @@ const main = async () => {
   app.listen(PORT)
 }
 
-main()
+if (!process.env.JEST_WORKER_ID) {
+  main()
+}
