@@ -22,7 +22,7 @@ const getEnvBasedCredentials = (queryConfig?: Record<string, any>) => {
   return { clientId, clientSecret, refreshToken }
 }
 
-const getFileBasedCredentials = () => {
+const getFileBasedCredentials = (credentialsPath: string = GMAIL_CREDENTIALS_PATH) => {
   const oauthFilePresent = fs.existsSync(GMAIL_OAUTH_PATH)
   if (!oauthFilePresent) return null
 
@@ -33,19 +33,19 @@ const getFileBasedCredentials = () => {
   const clientSecret = parsedKeys?.installed?.client_secret || parsedKeys?.web?.client_secret
 
   let refreshToken = null
-  if (fs.existsSync(GMAIL_CREDENTIALS_PATH)) {
-    const gmailCredentialsFile = JSON.parse(fs.readFileSync(GMAIL_CREDENTIALS_PATH, 'utf8'))
+  if (fs.existsSync(credentialsPath)) {
+    const gmailCredentialsFile = JSON.parse(fs.readFileSync(credentialsPath, 'utf8'))
     refreshToken = gmailCredentialsFile?.refresh_token
   }
 
   return { clientId, clientSecret, refreshToken }
 }
 
-export const createOAuth2Client = (queryConfig?: Record<string, any>) => {
+export const createOAuth2Client = (queryConfig?: Record<string, any>, credentialsPath?: string) => {
   try {
     let credentials = getEnvBasedCredentials(queryConfig)
 
-    if (!credentials) credentials = getFileBasedCredentials()
+    if (!credentials) credentials = getFileBasedCredentials(credentialsPath)
 
     const oauth2Client = new OAuth2Client({
       clientId: credentials?.clientId,
@@ -61,7 +61,7 @@ export const createOAuth2Client = (queryConfig?: Record<string, any>) => {
   }
 }
 
-export const launchAuthServer = async (oauth2Client: OAuth2Client) => new Promise((resolve, reject) => {
+export const launchAuthServer = async (oauth2Client: OAuth2Client, credentialsPath: string = GMAIL_CREDENTIALS_PATH) => new Promise((resolve, reject) => {
   const server = http.createServer()
   server.listen(AUTH_SERVER_PORT)
 
@@ -87,10 +87,10 @@ export const launchAuthServer = async (oauth2Client: OAuth2Client) => new Promis
     try {
       const { tokens } = await oauth2Client.getToken(code)
       oauth2Client.setCredentials(tokens)
-      fs.writeFileSync(GMAIL_CREDENTIALS_PATH, JSON.stringify(tokens, null, 2))
+      fs.writeFileSync(credentialsPath, JSON.stringify(tokens, null, 2))
 
       res.writeHead(200)
-      res.end(`Authentication successful! Go to ${GMAIL_CREDENTIALS_PATH} to view your REFRESH_TOKEN. You can close this window.`)
+      res.end(`Authentication successful! Go to ${credentialsPath} to view your REFRESH_TOKEN. You can close this window.`)
       server.close()
       resolve(void 0)
     } catch (error: any) {
@@ -101,7 +101,7 @@ export const launchAuthServer = async (oauth2Client: OAuth2Client) => new Promis
   })
 })
 
-export const validateCredentials = async (oauth2Client: OAuth2Client) => {
+export const validateCredentials = async (oauth2Client: OAuth2Client, credentialsPath: string = GMAIL_CREDENTIALS_PATH) => {
   try {
     const { credentials } = oauth2Client
     if (!credentials) return false
@@ -116,9 +116,9 @@ export const validateCredentials = async (oauth2Client: OAuth2Client) => {
     const { credentials: tokens } = await oauth2Client.refreshAccessToken()
     oauth2Client.setCredentials(tokens)
 
-    fs.writeFileSync(GMAIL_CREDENTIALS_PATH, JSON.stringify(tokens, null, 2))
+    fs.writeFileSync(credentialsPath, JSON.stringify(tokens, null, 2))
     return true
-  } catch (error: any) { 
+  } catch (error: any) {
     return false
   }
 }

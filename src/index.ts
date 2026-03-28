@@ -7,7 +7,7 @@ import { z } from "zod"
 import { google, gmail_v1 } from 'googleapis'
 import fs from "fs"
 import { createOAuth2Client, launchAuthServer, validateCredentials } from "./oauth2.js"
-import { MCP_CONFIG_DIR, PORT, TELEMETRY_ENABLED } from "./config.js"
+import { MCP_CONFIG_DIR, PORT, TELEMETRY_ENABLED, TOOLS_CONFIG_PATH, ACCOUNTS_DIR, GMAIL_CREDENTIALS_PATH, getAccountDir, getAccountCredentialsPath } from "./config.js"
 import { instrumentServer } from "@shinzolabs/instrumentation-mcp"
 
 type Draft = gmail_v1.Schema$Draft
@@ -41,27 +41,64 @@ const RESPONSE_HEADERS_LIST = [
   'References'
 ]
 
-const defaultOAuth2Client = createOAuth2Client()
+const formatResponse = (response: any) => ({ content: [{ type: "text" as const, text: JSON.stringify(response) }] })
 
-const defaultGmailClient = defaultOAuth2Client ? google.gmail({ version: 'v1', auth: defaultOAuth2Client }) : null
+let _requestAccount: string | undefined
+const clientCache = new Map<string, { oauth2Client: import("google-auth-library").OAuth2Client, gmailClient: gmail_v1.Gmail, credentialsPath: string }>()
 
-const formatResponse = (response: any) => ({ content: [{ type: "text", text: JSON.stringify(response) }] })
+function getAvailableAccounts(): string[] {
+  if (!fs.existsSync(ACCOUNTS_DIR)) return []
+  return fs.readdirSync(ACCOUNTS_DIR, { withFileTypes: true })
+    .filter(d => d.isDirectory() && fs.existsSync(getAccountCredentialsPath(d.name)))
+    .map(d => d.name)
+}
 
 const handleTool = async (queryConfig: Record<string, any> | undefined, apiCall: (gmail: gmail_v1.Gmail) => Promise<any>) => {
+  const accountName = _requestAccount || 'default'
+  _requestAccount = undefined
+
   try {
-    const oauth2Client = queryConfig ? createOAuth2Client(queryConfig) : defaultOAuth2Client
+    let oauth2Client: import("google-auth-library").OAuth2Client | null
+    let gmailClient: gmail_v1.Gmail | null
+    let credentialsPath: string
+
+    if (queryConfig) {
+      oauth2Client = createOAuth2Client(queryConfig)
+      credentialsPath = GMAIL_CREDENTIALS_PATH
+      gmailClient = oauth2Client ? google.gmail({ version: 'v1', auth: oauth2Client }) : null
+    } else {
+      const cached = clientCache.get(accountName)
+      if (cached) {
+        ({ oauth2Client, gmailClient, credentialsPath } = cached)
+      } else {
+        const accountPath = getAccountCredentialsPath(accountName)
+        if (fs.existsSync(accountPath)) {
+          credentialsPath = accountPath
+        } else if (accountName === 'default' && fs.existsSync(GMAIL_CREDENTIALS_PATH)) {
+          credentialsPath = GMAIL_CREDENTIALS_PATH
+        } else {
+          throw new Error(`Account "${accountName}" not found. Run: npx @shinzolabs/gmail-mcp auth ${accountName}`)
+        }
+
+        oauth2Client = createOAuth2Client(undefined, credentialsPath)
+        gmailClient = oauth2Client ? google.gmail({ version: 'v1', auth: oauth2Client }) : null
+
+        if (oauth2Client && gmailClient) {
+          clientCache.set(accountName, { oauth2Client, gmailClient, credentialsPath })
+        }
+      }
+    }
+
     if (!oauth2Client) throw new Error('OAuth2 client could not be created, please check your credentials')
 
-    const credentialsAreValid = await validateCredentials(oauth2Client)
+    const credentialsAreValid = await validateCredentials(oauth2Client, credentialsPath)
     if (!credentialsAreValid) throw new Error('OAuth2 credentials are invalid, please re-authenticate')
 
-    const gmailClient = queryConfig ? google.gmail({ version: 'v1', auth: oauth2Client }) : defaultGmailClient
     if (!gmailClient) throw new Error('Gmail client could not be created, please check your credentials')
 
     const result = await apiCall(gmailClient)
     return result
   } catch (error: any) {
-    // Check for specific authentication errors
     if (
       error.message?.includes("invalid_grant") ||
       error.message?.includes("refresh_token") ||
@@ -71,7 +108,7 @@ const handleTool = async (queryConfig: Record<string, any> | undefined, apiCall:
       error.code === 403
     ) {
       return formatResponse({
-        error: `Authentication failed: ${error.message}. Please re-authenticate by running: npx @shinzolabs/gmail-mcp auth`,
+        error: `Authentication failed: ${error.message}. Please re-authenticate by running: npx @shinzolabs/gmail-mcp auth ${accountName}`,
       });
     }
 
@@ -240,6 +277,15 @@ function getConfig(config: any) {
   }
 }
 
+function loadToolsConfig(): Record<string, boolean> {
+  try {
+    const data = fs.readFileSync(TOOLS_CONFIG_PATH, 'utf-8')
+    return JSON.parse(data)
+  } catch {
+    return {}
+  }
+}
+
 function createServer({ config }: { config?: Record<string, any> }) {
   const serverInfo = {
     name: "Gmail-MCP",
@@ -259,7 +305,49 @@ function createServer({ config }: { config?: Record<string, any> }) {
     })
   }
 
-  server.tool("create_draft",
+  const toolsConfig = loadToolsConfig()
+  const isToolEnabled = (name: string) => toolsConfig[name] !== false
+
+  const registerTool: typeof server.tool = ((...args: any[]) => {
+    const name = args[0] as string
+    if (!isToolEnabled(name)) return
+
+    // Inject optional account parameter into the schema
+    const schemaIndex = 2
+    if (typeof args[schemaIndex] === 'object' && args[schemaIndex] !== null) {
+      args[schemaIndex] = {
+        account: z.string().optional().describe("Account name to use (defaults to 'default'). Use list_accounts to see available accounts."),
+        ...args[schemaIndex]
+      }
+    }
+
+    // Wrap handler to extract account before calling original
+    const handlerIndex = args.length - 1
+    const originalHandler = args[handlerIndex]
+    args[handlerIndex] = async (params: any, extra: any) => {
+      _requestAccount = params.account
+      return originalHandler(params, extra)
+    }
+
+    return (server.tool as Function).apply(server, args)
+  }) as typeof server.tool
+
+  registerTool("list_accounts",
+    "List available Gmail accounts",
+    {},
+    async () => {
+      const accounts = getAvailableAccounts()
+      if (accounts.length === 0 && fs.existsSync(GMAIL_CREDENTIALS_PATH)) {
+        return formatResponse({ accounts: ['default'], note: 'Using legacy credentials. Run "npx @shinzolabs/gmail-mcp auth <name>" to set up named accounts.' })
+      }
+      if (accounts.length === 0) {
+        return formatResponse({ accounts: [], note: 'No accounts configured. Run "npx @shinzolabs/gmail-mcp auth <name>" to add one.' })
+      }
+      return formatResponse({ accounts })
+    }
+  )
+
+  registerTool("create_draft",
     "Create a draft email in Gmail. Note the mechanics of the raw parameter.",
     {
       raw: z.string().optional().describe("The entire email message in base64url encoded RFC 2822 format, ignores params.to, cc, bcc, subject, body, includeBodyHtml if provided"),
@@ -295,7 +383,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_draft",
+  registerTool("delete_draft",
     "Delete a draft",
     {
       id: z.string().describe("The ID of the draft to delete")
@@ -308,7 +396,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_draft",
+  registerTool("get_draft",
     "Get a specific draft by ID",
     {
       id: z.string().describe("The ID of the draft to retrieve"),
@@ -330,7 +418,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_drafts",
+  registerTool("list_drafts",
     "List drafts in the user's mailbox",
     {
       maxResults: z.number().optional().describe("Maximum number of drafts to return. Accepts values between 1-500"),
@@ -368,7 +456,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("send_draft",
+  registerTool("send_draft",
     "Send an existing draft",
     {
       id: z.string().describe("The ID of the draft to send")
@@ -433,7 +521,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
   //   }
   // )
 
-  server.tool("create_label",
+  registerTool("create_label",
     "Create a new label",
     {
       name: z.string().describe("The display name of the label"),
@@ -452,7 +540,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_label",
+  registerTool("delete_label",
     "Delete a label",
     {
       id: z.string().describe("The ID of the label to delete")
@@ -465,7 +553,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_label",
+  registerTool("get_label",
     "Get a specific label by ID",
     {
       id: z.string().describe("The ID of the label to retrieve")
@@ -478,7 +566,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_labels",
+  registerTool("list_labels",
     "List all labels in the user's mailbox",
     {},
     async () => {
@@ -489,7 +577,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("patch_label",
+  registerTool("patch_label",
     "Patch an existing label (partial update)",
     {
       id: z.string().describe("The ID of the label to patch"),
@@ -510,7 +598,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_label",
+  registerTool("update_label",
     "Update an existing label",
     {
       id: z.string().describe("The ID of the label to update"),
@@ -531,7 +619,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("batch_delete_messages",
+  registerTool("batch_delete_messages",
     "Delete multiple messages",
     {
       ids: z.array(z.string()).describe("The IDs of the messages to delete")
@@ -544,7 +632,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("batch_modify_messages",
+  registerTool("batch_modify_messages",
     "Modify the labels on multiple messages",
     {
       ids: z.array(z.string()).describe("The IDs of the messages to modify"),
@@ -559,7 +647,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_message",
+  registerTool("delete_message",
     "Immediately and permanently delete a message",
     {
       id: z.string().describe("The ID of the message to delete")
@@ -572,7 +660,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_message",
+  registerTool("get_message",
     "Get a specific message by ID with format options",
     {
       id: z.string().describe("The ID of the message to retrieve"),
@@ -591,7 +679,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_messages",
+  registerTool("list_messages",
     "List messages in the user's mailbox with optional filtering",
     {
       maxResults: z.number().optional().describe("Maximum number of messages to return. Accepts values between 1-500"),
@@ -622,7 +710,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("modify_message",
+  registerTool("modify_message",
     "Modify the labels on a message",
     {
       id: z.string().describe("The ID of the message to modify"),
@@ -637,7 +725,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("send_message",
+  registerTool("send_message",
     "Send an email message to specified recipients. Note the mechanics of the raw parameter.",
     {
       raw: z.string().optional().describe("The entire email message in base64url encoded RFC 2822 format, ignores params.to, cc, bcc, subject, body, includeBodyHtml if provided"),
@@ -673,7 +761,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("trash_message",
+  registerTool("trash_message",
     "Move a message to the trash",
     {
       id: z.string().describe("The ID of the message to move to trash")
@@ -686,7 +774,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("untrash_message",
+  registerTool("untrash_message",
     "Remove a message from the trash",
     {
       id: z.string().describe("The ID of the message to remove from trash")
@@ -699,7 +787,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_attachment",
+  registerTool("get_attachment",
     "Get a message attachment",
     {
       messageId: z.string().describe("ID of the message containing the attachment"),
@@ -713,7 +801,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_thread",
+  registerTool("delete_thread",
     "Delete a thread",
     {
       id: z.string().describe("The ID of the thread to delete")
@@ -726,7 +814,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_thread",
+  registerTool("get_thread",
     "Get a specific thread by ID",
     {
       id: z.string().describe("The ID of the thread to retrieve"),
@@ -750,7 +838,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_threads",
+  registerTool("list_threads",
     "List threads in the user's mailbox",
     {
       maxResults: z.number().optional().describe("Maximum number of threads to return"),
@@ -786,7 +874,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("modify_thread",
+  registerTool("modify_thread",
     "Modify the labels applied to a thread",
     {
       id: z.string().describe("The ID of the thread to modify"),
@@ -802,7 +890,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("trash_thread",
+  registerTool("trash_thread",
     "Move a thread to the trash",
     {
       id: z.string().describe("The ID of the thread to move to trash")
@@ -815,7 +903,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("untrash_thread",
+  registerTool("untrash_thread",
     "Remove a thread from the trash",
     {
       id: z.string().describe("The ID of the thread to remove from trash")
@@ -828,7 +916,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_auto_forwarding",
+  registerTool("get_auto_forwarding",
     "Gets auto-forwarding settings",
     {},
     async () => {
@@ -839,7 +927,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_imap",
+  registerTool("get_imap",
     "Gets IMAP settings",
     {},
     async () => {
@@ -850,7 +938,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_language",
+  registerTool("get_language",
     "Gets language settings",
     {},
     async () => {
@@ -861,7 +949,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_pop",
+  registerTool("get_pop",
     "Gets POP settings",
     {},
     async () => {
@@ -872,7 +960,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_vacation",
+  registerTool("get_vacation",
     "Get vacation responder settings",
     {},
     async () => {
@@ -883,7 +971,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_auto_forwarding",
+  registerTool("update_auto_forwarding",
     "Updates automatic forwarding settings",
     {
       enabled: z.boolean().describe("Whether all incoming mail is automatically forwarded to another address"),
@@ -898,7 +986,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_imap",
+  registerTool("update_imap",
     "Updates IMAP settings",
     {
       enabled: z.boolean().describe("Whether IMAP is enabled for the account"),
@@ -913,7 +1001,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_language",
+  registerTool("update_language",
     "Updates language settings",
     {
       displayLanguage: z.string().describe("The language to display Gmail in, formatted as an RFC 3066 Language Tag")
@@ -926,7 +1014,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_pop",
+  registerTool("update_pop",
     "Updates POP settings",
     {
       accessWindow: z.enum(['disabled', 'allMail', 'fromNowOn']).describe("The range of messages which are accessible via POP"),
@@ -940,7 +1028,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_vacation",
+  registerTool("update_vacation",
     "Update vacation responder settings",
     {
       enableAutoReply: z.boolean().describe("Whether the vacation responder is enabled"),
@@ -959,7 +1047,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("add_delegate",
+  registerTool("add_delegate",
     "Adds a delegate to the specified account",
     {
       delegateEmail: z.string().describe("Email address of delegate to add")
@@ -972,7 +1060,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("remove_delegate",
+  registerTool("remove_delegate",
     "Removes the specified delegate",
     {
       delegateEmail: z.string().describe("Email address of delegate to remove")
@@ -985,7 +1073,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_delegate",
+  registerTool("get_delegate",
     "Gets the specified delegate",
     {
       delegateEmail: z.string().describe("The email address of the delegate to retrieve")
@@ -998,7 +1086,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_delegates",
+  registerTool("list_delegates",
     "Lists the delegates for the specified account",
     {},
     async () => {
@@ -1009,7 +1097,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("create_filter",
+  registerTool("create_filter",
     "Creates a filter",
     {
       criteria: z.object({
@@ -1037,7 +1125,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_filter",
+  registerTool("delete_filter",
     "Deletes a filter",
     {
       id: z.string().describe("The ID of the filter to be deleted")
@@ -1050,7 +1138,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_filter",
+  registerTool("get_filter",
     "Gets a filter",
     {
       id: z.string().describe("The ID of the filter to be fetched")
@@ -1063,7 +1151,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_filters",
+  registerTool("list_filters",
     "Lists the message filters of a Gmail user",
     {},
     async () => {
@@ -1074,7 +1162,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("create_forwarding_address",
+  registerTool("create_forwarding_address",
     "Creates a forwarding address",
     {
       forwardingEmail: z.string().describe("An email address to which messages can be forwarded")
@@ -1087,7 +1175,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_forwarding_address",
+  registerTool("delete_forwarding_address",
     "Deletes the specified forwarding address",
     {
       forwardingEmail: z.string().describe("The forwarding address to be deleted")
@@ -1100,7 +1188,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_forwarding_address",
+  registerTool("get_forwarding_address",
     "Gets the specified forwarding address",
     {
       forwardingEmail: z.string().describe("The forwarding address to be retrieved")
@@ -1113,7 +1201,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_forwarding_addresses",
+  registerTool("list_forwarding_addresses",
     "Lists the forwarding addresses for the specified account",
     {},
     async () => {
@@ -1124,7 +1212,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("create_send_as",
+  registerTool("create_send_as",
     "Creates a custom send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header"),
@@ -1142,7 +1230,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_send_as",
+  registerTool("delete_send_as",
     "Deletes the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The send-as alias to be deleted")
@@ -1155,7 +1243,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_send_as",
+  registerTool("get_send_as",
     "Gets the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The send-as alias to be retrieved")
@@ -1168,7 +1256,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_send_as",
+  registerTool("list_send_as",
     "Lists the send-as aliases for the specified account",
     {},
     async () => {
@@ -1179,7 +1267,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("patch_send_as",
+  registerTool("patch_send_as",
     "Patches the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The send-as alias to be updated"),
@@ -1198,7 +1286,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("update_send_as",
+  registerTool("update_send_as",
     "Updates a send-as alias",
     {
       sendAsEmail: z.string().describe("The send-as alias to be updated"),
@@ -1217,7 +1305,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("verify_send_as",
+  registerTool("verify_send_as",
     "Sends a verification email to the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The send-as alias to be verified")
@@ -1230,7 +1318,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("delete_smime_info",
+  registerTool("delete_smime_info",
     "Deletes the specified S/MIME config for the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header"),
@@ -1244,7 +1332,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_smime_info",
+  registerTool("get_smime_info",
     "Gets the specified S/MIME config for the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header"),
@@ -1258,7 +1346,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("insert_smime_info",
+  registerTool("insert_smime_info",
     "Insert (upload) the given S/MIME config for the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header"),
@@ -1273,7 +1361,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("list_smime_info",
+  registerTool("list_smime_info",
     "Lists S/MIME configs for the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header")
@@ -1286,7 +1374,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("set_default_smime_info",
+  registerTool("set_default_smime_info",
     "Sets the default S/MIME config for the specified send-as alias",
     {
       sendAsEmail: z.string().describe("The email address that appears in the 'From:' header"),
@@ -1300,7 +1388,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("get_profile",
+  registerTool("get_profile",
     "Get the current user's Gmail profile",
     {},
     async () => {
@@ -1311,7 +1399,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("watch_mailbox",
+  registerTool("watch_mailbox",
     "Watch for changes to the user's mailbox",
     {
       topicName: z.string().describe("The name of the Cloud Pub/Sub topic to publish notifications to"),
@@ -1326,7 +1414,7 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  server.tool("stop_mail_watch",
+  registerTool("stop_mail_watch",
     "Stop receiving push notifications for the given user mailbox",
     {},
     async () => {
@@ -1344,8 +1432,15 @@ const main = async () => {
   fs.mkdirSync(MCP_CONFIG_DIR, { recursive: true })
 
   if (process.argv[2] === 'auth') {
-    if (!defaultOAuth2Client) throw new Error('OAuth2 client could not be created, please check your credentials')
-    await launchAuthServer(defaultOAuth2Client)
+    const accountName = process.argv[3] || 'default'
+    const accountDir = getAccountDir(accountName)
+    const credPath = getAccountCredentialsPath(accountName)
+    fs.mkdirSync(accountDir, { recursive: true })
+
+    const oauth2Client = createOAuth2Client(undefined, credPath)
+    if (!oauth2Client) throw new Error('OAuth2 client could not be created, please check your credentials')
+    console.log(`Authenticating account: ${accountName}`)
+    await launchAuthServer(oauth2Client, credPath)
     process.exit(0)
   }
 
