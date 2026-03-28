@@ -41,12 +41,14 @@ To run this MCP server, you will need to set up a Google API Client for your org
 5. Download and save the OAuth keys JSON as `~/.gmail-mcp/gcp-oauth.keys.json`. ⚠️ NOTE: to create `~/.gmail-mcp/` through MacOS's Finder app you need to [enable hidden files](https://stackoverflow.com/questions/5891365/mac-os-x-doesnt-allow-to-name-files-starting-with-a-dot-how-do-i-name-the-hta) first.
 6. (Optional) For remote server installation (ex. using Smithery CLI), note the `CLIENT_ID` and `CLIENT_SECRET` from this file.
 
-#### Client OAuth (once per user)
+#### Client OAuth (once per user per account)
 
 1. Have the user copy `~/.gmail-mcp/gcp-oauth.keys.json` to their computer at the same path.
-2. Run `npx @shinzolabs/gmail-mcp auth`.
+2. Run `npx @shinzolabs/gmail-mcp auth` to authenticate the default account, or `npx @shinzolabs/gmail-mcp auth <account-name>` for a named account (e.g. `npx @shinzolabs/gmail-mcp auth work`).
 3. A browser window will open where the user may select a profile, review the requested scopes, and approve.
-4. (Optional) For remote server installation, note the file path mentioned in the success message (`~/.gmail-mcp/credentials.json` by default). The user's `REFRESH_TOKEN` will be found here.
+4. Credentials are stored in `~/.gmail-mcp/accounts/<account-name>/credentials.json`.
+5. Repeat steps 2-3 for each additional Gmail account.
+6. (Optional) For remote server installation, the user's `REFRESH_TOKEN` will be found in the credentials file.
 
 ## Client Configuration
 
@@ -121,8 +123,55 @@ pnpm i && pnpm build
 | `REFRESH_TOKEN`          | OAuth refresh token (found in `GMAIL_CREDENTIALS_PATH`) | Yes if remote server connection | `''`                                 |
 | `PORT`                   | Port for Streamable HTTP transport method               | No                              | `3000`                               |
 | `TELEMETRY_ENABLED`      | Enable telemetry                                        | No                              | `true`                               |
+| `TOOLS_CONFIG_PATH`      | Path to tools configuration file (enable/disable tools) | No                              | `MCP_CONFIG_DIR/tools.json`          |
+
+## Multi-Account Support
+
+Gmail MCP supports multiple Gmail accounts. Each tool accepts an optional `account` parameter to specify which account to use.
+
+### Setup
+
+Authenticate each account with a unique name:
+```bash
+npx @shinzolabs/gmail-mcp auth personal
+npx @shinzolabs/gmail-mcp auth work
+```
+
+Credentials are stored separately in `~/.gmail-mcp/accounts/<name>/credentials.json`.
+
+### Usage
+
+- Omitting the `account` parameter defaults to the `default` account.
+- Pass `account: "work"` (or any configured name) to any tool to use that account.
+- Use the `list_accounts` tool to see all available accounts.
+
+### Backwards Compatibility
+
+If you previously authenticated without an account name, your existing `~/.gmail-mcp/credentials.json` will continue to work as the `default` account.
+
+## Tool Configuration
+
+You can enable or disable individual tools by placing a `tools.json` file at `~/.gmail-mcp/tools.json` (or the path specified by `TOOLS_CONFIG_PATH`). Each key is a tool name and the value is `true` (enabled) or `false` (disabled). Tools not listed in the file are enabled by default.
+
+Example `tools.json` to disable destructive and send operations:
+```json
+{
+  "delete_message": false,
+  "batch_delete_messages": false,
+  "delete_thread": false,
+  "delete_draft": false,
+  "delete_label": false,
+  "send_message": false,
+  "send_draft": false,
+  "trash_message": false,
+  "trash_thread": false
+}
+```
 
 ## Supported Endpoints
+
+### Account Management
+- `list_accounts`: List available Gmail accounts
 
 ### User Management
 - `get_profile`: Get the current user's Gmail profile
