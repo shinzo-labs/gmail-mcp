@@ -1354,9 +1354,16 @@ const main = async () => {
   const transport = new StdioServerTransport()
   await stdioServer.connect(transport)
 
-  // Streamable HTTP Server
-  const { app } = createStatefulServer(createServer)
-  app.listen(PORT)
+  // Streamable HTTP Server (enabled by default; set MCP_HTTP=false to disable)
+  const mcpHttpDisabled = process.env.MCP_HTTP === 'false'
+  if (!mcpHttpDisabled) {
+    const { app } = createStatefulServer(createServer)
+    app.listen(PORT, () => {
+      process.stderr.write(`[gmail-mcp] HTTP transport enabled on port ${PORT}\n`)
+    })
+  } else {
+    process.stderr.write('[gmail-mcp] HTTP transport disabled (MCP_HTTP=false)\n')
+  }
 }
 
 main()
