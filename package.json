@@ -10,7 +10,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node ./dist/index.js",
     "auth": "node ./dist/index.js auth",
-    "test": "jest"
+    "test": "jest",
+    "prepare": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.16.0",
