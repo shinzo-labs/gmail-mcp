@@ -116,7 +116,16 @@ export const validateCredentials = async (oauth2Client: OAuth2Client) => {
     const { credentials: tokens } = await oauth2Client.refreshAccessToken()
     oauth2Client.setCredentials(tokens)
 
-    fs.writeFileSync(GMAIL_CREDENTIALS_PATH, JSON.stringify(tokens, null, 2))
+    // Merge with existing file to preserve refresh_token — Google does not
+    // always return it on refresh, and losing it breaks all future refreshes.
+    const existing = fs.existsSync(GMAIL_CREDENTIALS_PATH)
+      ? JSON.parse(fs.readFileSync(GMAIL_CREDENTIALS_PATH, 'utf8'))
+      : {}
+    const merged = { ...existing, ...tokens }
+    if (!merged.refresh_token && existing.refresh_token) {
+      merged.refresh_token = existing.refresh_token
+    }
+    fs.writeFileSync(GMAIL_CREDENTIALS_PATH, JSON.stringify(merged, null, 2))
     return true
   } catch (error: any) { 
     return false
