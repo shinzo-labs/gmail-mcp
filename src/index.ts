@@ -1355,8 +1355,20 @@ const main = async () => {
   await stdioServer.connect(transport)
 
   // Streamable HTTP Server
+  // The HTTP transport is best-effort: if the port is already in use (e.g. another
+  // instance of this server is running, or another app is bound to PORT), we log a
+  // warning and continue with stdio-only. Without this guard, an unhandled 'error'
+  // event on the Server crashes the entire process, taking down the working stdio
+  // transport with it. See https://github.com/shinzo-labs/gmail-mcp/issues for context.
   const { app } = createStatefulServer(createServer)
-  app.listen(PORT)
+  const httpServer = app.listen(PORT)
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[gmail-mcp] HTTP transport disabled: port ${PORT} already in use. Stdio transport still active. Set PORT=<other-port> to enable HTTP transport.`)
+    } else {
+      console.error(`[gmail-mcp] HTTP transport error: ${err.message}. Stdio transport still active.`)
+    }
+  })
 }
 
 main()
