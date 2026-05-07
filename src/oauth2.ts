@@ -5,6 +5,7 @@ import http from "http"
 import open from "open"
 
 const AUTH_SCOPES = [
+  'https://mail.google.com/',
   'https://www.googleapis.com/auth/gmail.modify',
   'https://www.googleapis.com/auth/gmail.compose',
   'https://www.googleapis.com/auth/gmail.send',
