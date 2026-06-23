@@ -20,6 +20,14 @@ type MessagePartHeader = gmail_v1.Schema$MessagePartHeader
 type MessageSendParams = gmail_v1.Params$Resource$Users$Messages$Send
 type Thread = gmail_v1.Schema$Thread
 
+type Attachment = {
+  filename?: string
+  mimeType?: string
+  content?: string
+  path?: string
+  inline?: boolean
+}
+
 type NewMessage = {
   threadId?: string
   raw?: string
@@ -28,13 +36,21 @@ type NewMessage = {
   bcc?: string[] | undefined
   subject?: string | undefined
   body?: string | undefined
+  htmlBody?: string | undefined
+  replyToMessageId?: string | undefined
+  inReplyTo?: string | undefined
+  references?: string | undefined
   includeBodyHtml?: boolean
+  attachments?: Attachment[]
+  skipQuotedContent?: boolean
 }
 
 const RESPONSE_HEADERS_LIST = [
   'Date',
   'From',
   'To',
+  'Cc',
+  'Bcc',
   'Subject',
   'Message-ID',
   'In-Reply-To',
@@ -161,34 +177,20 @@ const getQuotedContent = (thread: Thread) => {
   return quotedContent.join('\n')
 }
 
-const getThreadHeaders = (thread: Thread) => {
-  let headers: string[] = []
-
-  if (!thread.messages?.length) return headers
-
-  const lastMessage = thread.messages[thread.messages.length - 1]
-  const references: string[] = []
-
-  let subjectHeader = findHeader(lastMessage.payload?.headers || [], 'subject')
-  if (subjectHeader) {
-    if (!subjectHeader.toLowerCase().startsWith('re:')) {
-      subjectHeader = `Re: ${subjectHeader}`
-    }
-    headers.push(`Subject: ${subjectHeader}`)
+// Derive reply headers (Re: subject, In-Reply-To, References) from a message's headers.
+const deriveReply = (msgHeaders: MessagePartHeader[]) => {
+  let subject = findHeader(msgHeaders, 'subject') || ''
+  if (subject && !subject.toLowerCase().startsWith('re:')) subject = `Re: ${subject}`
+  const messageId = findHeader(msgHeaders, 'message-id')
+  const refsHeader = findHeader(msgHeaders, 'references')
+  const references = messageId
+    ? [refsHeader, messageId].filter(Boolean).join(' ')
+    : (refsHeader || undefined)
+  return {
+    subject: subject || undefined,
+    inReplyTo: messageId || undefined,
+    references: references || undefined
   }
-
-  const messageIdHeader = findHeader(lastMessage.payload?.headers || [], 'message-id')
-  if (messageIdHeader) {
-    headers.push(`In-Reply-To: ${messageIdHeader}`)
-    references.push(messageIdHeader)
-  }
-
-  const referencesHeader = findHeader(lastMessage.payload?.headers || [], 'references')
-  if (referencesHeader) references.unshift(...referencesHeader.split(' '))
-
-  if (references.length > 0) headers.push(`References: ${references.join(' ')}`)
-
-  return headers
 }
 
 const wrapTextBody = (text: string): string => text.split('\n').map(line => {
@@ -197,38 +199,213 @@ const wrapTextBody = (text: string): string => text.split('\n').map(line => {
   return chunks.join('=\n')
 }).join('\n')
 
+// Strip CR/LF from header values to prevent RFC822 header injection via user-controlled fields.
+const sanitizeHeaderValue = (value: string) => value.replace(/[\r\n]+/g, ' ').trim()
+
+// RFC 5322 header folding: wrap long headers onto continuation lines (CRLF + space),
+// breaking after commas (address lists). Never emits quoted-printable "=\n" (which is invalid in headers).
+const foldHeader = (name: string, value: string): string => {
+  if (`${name}: ${value}`.length <= 78) return `${name}: ${value}`
+  const segments = value.split(', ')
+  const lines: string[] = []
+  let line = `${name}:`
+  segments.forEach((seg, i) => {
+    const token = i < segments.length - 1 ? `${seg},` : seg
+    const candidate = `${line} ${token}`
+    if (candidate.length > 78 && line !== `${name}:`) {
+      lines.push(line)
+      line = ` ${token}`
+    } else {
+      line = candidate
+    }
+  })
+  lines.push(line)
+  return lines.join('\r\n')
+}
+
+// RFC 2047 encoded-word for non-ASCII header text. ASCII passes through untouched.
+const isAscii = (s: string) => /^[\x00-\x7F]*$/.test(s)
+
+const encodeWord = (text: string): string => {
+  const bytes = Buffer.from(text, 'utf-8')
+  const maxBytes = 36 // 36B -> base64 48ch -> word 60ch, safely under the RFC 2047 75ch encoded-word limit
+  const words: string[] = []
+  for (let i = 0; i < bytes.length;) {
+    let end = Math.min(i + maxBytes, bytes.length)
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end-- // don't split a UTF-8 sequence
+    words.push(`=?UTF-8?B?${bytes.subarray(i, end).toString('base64')}?=`)
+    i = end
+  }
+  return words.join('\r\n ') // fold between encoded-words with CRLF + space
+}
+
+// Encode only a display name (never the addr-spec) for non-ASCII addresses.
+const encodeAddress = (addr: string): string => {
+  const value = sanitizeHeaderValue(addr)
+  const match = value.match(/^(.*?)\s*<([^>]+)>$/)
+  if (!match) return value // bare addr-spec, e.g. a@b.com
+  const name = match[1].replace(/^"(.*)"$/, '$1')
+  if (!name) return `<${match[2]}>`
+  return `${isAscii(name) ? `"${name.replace(/"/g, '')}"` : encodeWord(name)} <${match[2]}>`
+}
+
+// Depth-first search for the first part of a given MIME type that carries inline body data.
+const findPartByMime = (part: MessagePart | undefined, mimeType: string): MessagePart | undefined => {
+  if (!part) return undefined
+  if (part.mimeType === mimeType && part.body?.data) return part
+  for (const sub of part.parts || []) {
+    const found = findPartByMime(sub, mimeType)
+    if (found) return found
+  }
+  return undefined
+}
+
+const MIME_TYPES: Record<string, string> = {
+  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', json: 'application/json',
+  html: 'text/html', htm: 'text/html', xml: 'application/xml', zip: 'application/zip',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', svg: 'image/svg+xml', ico: 'image/x-icon',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  mp3: 'audio/mpeg', mp4: 'video/mp4', mov: 'video/quicktime'
+}
+
+const guessMimeType = (filename: string) => {
+  const ext = filename.includes('.') ? filename.split('.').pop()!.toLowerCase() : ''
+  return MIME_TYPES[ext] || 'application/octet-stream'
+}
+
+// Plain quoted form for ASCII filenames; RFC 2231 extended form for non-ASCII.
+const encodeHeaderFilename = (key: string, filename: string) =>
+  /^[\x20-\x7E]*$/.test(filename)
+    ? `${key}="${filename.replace(/"/g, '')}"`
+    : `${key}*=UTF-8''${encodeURIComponent(filename)}`
+
+const buildAttachmentPart = (attachment: Attachment, boundary: string): string => {
+  const filename = attachment.filename || (attachment.path ? attachment.path.split('/').pop()! : 'attachment')
+  const mimeType = attachment.mimeType || guessMimeType(filename)
+  let base64 = attachment.content ?? (attachment.path ? fs.readFileSync(attachment.path).toString('base64') : '')
+  if (!base64) throw new Error(`Attachment "${filename}" has neither content nor a readable path`)
+  // Accept standard or url-safe base64 input; normalize and pad, then wrap at 76 chars (RFC 2045).
+  base64 = base64.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '').replace(/=+$/, '')
+  while (base64.length % 4) base64 += '='
+  const wrapped = (base64.match(/.{1,76}/g) || []).join('\r\n')
+  const disposition = attachment.inline ? 'inline' : 'attachment'
+  return [
+    `--${boundary}`,
+    `Content-Type: ${mimeType}; ${encodeHeaderFilename('name', filename)}`,
+    'Content-Transfer-Encoding: base64',
+    `Content-Disposition: ${disposition}; ${encodeHeaderFilename('filename', filename)}`,
+    '',
+    wrapped
+  ].join('\r\n')
+}
+
+const wrapBase64 = (base64: string) => (base64.replace(/\s+/g, '').match(/.{1,76}/g) || []).join('\r\n')
+
+const buildTextPart = (text: string) => [
+  'Content-Type: text/plain; charset="UTF-8"',
+  'Content-Transfer-Encoding: quoted-printable',
+  '',
+  text
+]
+
+const buildHtmlPart = (html: string) => [
+  'Content-Type: text/html; charset="UTF-8"',
+  'Content-Transfer-Encoding: base64',
+  '',
+  wrapBase64(Buffer.from(html, 'utf-8').toString('base64'))
+]
+
+// Minimal HTML -> plain-text fallback for the text/plain alternative when only htmlBody is given.
+const htmlToPlainText = (html: string) => html
+  .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, '')
+  .replace(/<br\s*\/?>/gi, '\n')
+  .replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n')
+  .replace(/<[^>]+>/g, '')
+  .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
+  .replace(/\n{3,}/g, '\n\n')
+  .trim()
+
 const constructRawMessage = async (gmail: gmail_v1.Gmail, params: NewMessage) => {
+  // Resolve reply context from an explicit message id (most precise) or the thread's last message.
+  let reply: { subject?: string; inReplyTo?: string; references?: string } = {}
+  if (params.replyToMessageId) {
+    const { data: original } = await gmail.users.messages.get({
+      userId: 'me', id: params.replyToMessageId, format: 'metadata', metadataHeaders: ['Subject', 'Message-ID', 'References']
+    })
+    reply = deriveReply(original.payload?.headers || [])
+    if (!params.threadId && original.threadId) params.threadId = original.threadId
+  }
+
   let thread: Thread | null = null
   if (params.threadId) {
-    const threadParams = { userId: 'me', id: params.threadId, format: 'full' }
-    const { data } = await gmail.users.threads.get(threadParams)
+    const { data } = await gmail.users.threads.get({ userId: 'me', id: params.threadId, format: 'full' })
     thread = data
+    if (!params.replyToMessageId && thread.messages?.length) {
+      reply = deriveReply(thread.messages[thread.messages.length - 1].payload?.headers || [])
+    }
   }
 
-  const message = []
-  if (params.to?.length) message.push(`To: ${wrapTextBody(params.to.join(', '))}`)
-  if (params.cc?.length) message.push(`Cc: ${wrapTextBody(params.cc.join(', '))}`)
-  if (params.bcc?.length) message.push(`Bcc: ${wrapTextBody(params.bcc.join(', '))}`)
-  if (thread) {
-    message.push(...getThreadHeaders(thread).map(header => wrapTextBody(header)))
-  } else if (params.subject) {
-    message.push(`Subject: ${wrapTextBody(params.subject)}`)
-  } else {
-    message.push('Subject: (No Subject)')
-  }
-  message.push('Content-Type: text/plain; charset="UTF-8"')
-  message.push('Content-Transfer-Encoding: quoted-printable')
-  message.push('MIME-Version: 1.0')
-  message.push('')
+  // Headers — explicit params always override reply-derived values.
+  const headers: string[] = []
+  if (params.to?.length) headers.push(foldHeader('To', params.to.map(encodeAddress).join(', ')))
+  if (params.cc?.length) headers.push(foldHeader('Cc', params.cc.map(encodeAddress).join(', ')))
+  if (params.bcc?.length) headers.push(foldHeader('Bcc', params.bcc.map(encodeAddress).join(', ')))
 
-  if (params.body) message.push(wrapTextBody(params.body))
+  const subject = params.subject !== undefined ? params.subject : (reply.subject ?? '(No Subject)')
+  const cleanSubject = sanitizeHeaderValue(subject)
+  headers.push(isAscii(cleanSubject) ? foldHeader('Subject', cleanSubject) : `Subject: ${encodeWord(cleanSubject)}`)
 
-  if (thread) {
+  const inReplyTo = params.inReplyTo ?? reply.inReplyTo
+  const references = params.references ?? reply.references
+  if (inReplyTo) headers.push(`In-Reply-To: ${sanitizeHeaderValue(inReplyTo)}`)
+  if (references) headers.push(`References: ${sanitizeHeaderValue(references)}`)
+  headers.push('MIME-Version: 1.0')
+
+  // Plain-text body (+ quoted reply history for threads).
+  const bodyParts: string[] = []
+  if (params.body) bodyParts.push(wrapTextBody(params.body))
+  else if (params.htmlBody !== undefined) bodyParts.push(wrapTextBody(htmlToPlainText(params.htmlBody)))
+  if (thread && !params.skipQuotedContent) {
     const quotedContent = getQuotedContent(thread)
     if (quotedContent) {
-      message.push('')
-      message.push(wrapTextBody(quotedContent))
+      bodyParts.push('')
+      bodyParts.push(wrapTextBody(quotedContent))
     }
+  }
+  const textBody = bodyParts.join('\r\n')
+
+  const rand = () => `${Date.now()}_${Math.floor(Math.random() * 1e9)}`
+
+  // Inner content: a single text/plain part, or multipart/alternative (text + html) when htmlBody is given.
+  let inner: string[]
+  if (params.htmlBody !== undefined) {
+    const altBoundary = `----=_Alt_${rand()}`
+    inner = [
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`, '',
+      `--${altBoundary}`, ...buildTextPart(textBody),
+      `--${altBoundary}`, ...buildHtmlPart(params.htmlBody),
+      `--${altBoundary}--`
+    ]
+  } else {
+    inner = buildTextPart(textBody)
+  }
+
+  // Wrap in multipart/mixed when there are attachments.
+  const message: string[] = [...headers]
+  if (params.attachments?.length) {
+    const mixedBoundary = `----=_Mixed_${rand()}`
+    message.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, '')
+    message.push(`--${mixedBoundary}`, ...inner)
+    for (const attachment of params.attachments) message.push(buildAttachmentPart(attachment, mixedBoundary))
+    message.push(`--${mixedBoundary}--`)
+  } else {
+    message.push(...inner)
   }
 
   return Buffer.from(message.join('\r\n')).toString('base64url').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -269,7 +446,18 @@ function createServer({ config }: { config?: Record<string, any> }) {
       bcc: z.array(z.string()).optional().describe("List of BCC recipient email addresses"),
       subject: z.string().optional().describe("The subject of the email"),
       body: z.string().optional().describe("The body of the email"),
-      includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large")
+      includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large"),
+      attachments: z.array(z.object({
+        filename: z.string().optional().describe("Attachment filename, e.g. report.pdf. Inferred from the path if omitted."),
+        mimeType: z.string().optional().describe("MIME type, e.g. application/pdf. Inferred from the filename extension if omitted."),
+        content: z.string().optional().describe("Base64-encoded file content. Provide either content or path; prefer path for large files to keep requests small."),
+        path: z.string().optional().describe("Local filesystem path for the server to read and attach. Provide either path or content."),
+        inline: z.boolean().optional().describe("Attach inline (e.g. an image referenced from HTML) rather than as a downloadable file. Defaults to false.")
+      })).optional().describe("Files to attach to the message"),
+      htmlBody: z.string().optional().describe("HTML body. When set, the message is sent as multipart/alternative; the plain-text part comes from body, or is auto-generated from the HTML when body is omitted."),
+      replyToMessageId: z.string().optional().describe("Message ID being replied to. Auto-populates In-Reply-To/References, the thread association, and a Re: subject (each overridable by the matching explicit param)."),
+      inReplyTo: z.string().optional().describe("Manual In-Reply-To header (the Message-ID being replied to). Normally set automatically via replyToMessageId."),
+      references: z.string().optional().describe("Manual References header (space-separated Message-IDs). Normally set automatically via replyToMessageId.")
     },
     async (params) => {
       return handleTool(config, async (gmail: gmail_v1.Gmail) => {
@@ -385,53 +573,88 @@ function createServer({ config }: { config?: Record<string, any> }) {
     }
   )
 
-  // TODO debug issue with subject not being applied correctly
-  // server.tool("update_draft",
-  //   "Replace a draft's content. Note the mechanics of the threadId and raw parameters.",
-  //   {
-  //     id: z.string().describe("The ID of the draft to update"),
-  //     threadId: z.string().optional().describe("The thread ID to associate this draft with, will be copied from the current draft if not provided"),
-  //     raw: z.string().optional().describe("The entire email message in base64url encoded RFC 2822 format, ignores params.to, cc, bcc, subject, body, includeBodyHtml if provided"),
-  //     to: z.array(z.string()).optional().describe("List of recipient email addresses, will be copied from the current draft if not provided"),
-  //     cc: z.array(z.string()).optional().describe("List of CC recipient email addresses, will be copied from the current draft if not provided"),
-  //     bcc: z.array(z.string()).optional().describe("List of BCC recipient email addresses, will be copied from the current draft if not provided"),
-  //     subject: z.string().optional().describe("The subject of the email, will be copied from the current draft if not provided"),
-  //     body: z.string().optional().describe("The body of the email, will be copied from the current draft if not provided"),
-  //     includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large")
-  //   },
-  //   async (params) => {
-  //     return handleTool(config, async (gmail: gmail_v1.Gmail) => {
-  //       let raw = params.raw
-  //       const currentDraft = await gmail.users.drafts.get({ userId: 'me', id: params.id, format: 'full' })
-  //       const { payload } = currentDraft.data.message ?? {}
+  server.tool("update_draft",
+    "Replace a draft's content. Note the mechanics of the threadId and raw parameters.",
+    {
+      id: z.string().describe("The ID of the draft to update"),
+      threadId: z.string().optional().describe("The thread ID to associate this draft with, will be copied from the current draft if not provided"),
+      raw: z.string().optional().describe("The entire email message in base64url encoded RFC 2822 format, ignores params.to, cc, bcc, subject, body, includeBodyHtml if provided"),
+      to: z.array(z.string()).optional().describe("List of recipient email addresses, will be copied from the current draft if not provided"),
+      cc: z.array(z.string()).optional().describe("List of CC recipient email addresses, will be copied from the current draft if not provided"),
+      bcc: z.array(z.string()).optional().describe("List of BCC recipient email addresses, will be copied from the current draft if not provided"),
+      subject: z.string().optional().describe("The subject of the email, will be copied from the current draft if not provided"),
+      body: z.string().optional().describe("The body of the email, will be copied from the current draft if not provided"),
+      includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large"),
+      attachments: z.array(z.object({
+        filename: z.string().optional().describe("Attachment filename, e.g. report.pdf. Inferred from the path if omitted."),
+        mimeType: z.string().optional().describe("MIME type, e.g. application/pdf. Inferred from the filename extension if omitted."),
+        content: z.string().optional().describe("Base64-encoded file content. Provide either content or path; prefer path for large files to keep requests small."),
+        path: z.string().optional().describe("Local filesystem path for the server to read and attach. Provide either path or content."),
+        inline: z.boolean().optional().describe("Attach inline (e.g. an image referenced from HTML) rather than as a downloadable file. Defaults to false.")
+      })).optional().describe("Files to attach to the message"),
+      htmlBody: z.string().optional().describe("HTML body. When set, the message is sent as multipart/alternative; the plain-text part comes from body, or is auto-generated from the HTML when body is omitted."),
+      replyToMessageId: z.string().optional().describe("Message ID being replied to. Auto-populates In-Reply-To/References, the thread association, and a Re: subject (each overridable by the matching explicit param)."),
+      inReplyTo: z.string().optional().describe("Manual In-Reply-To header (the Message-ID being replied to). Normally set automatically via replyToMessageId."),
+      references: z.string().optional().describe("Manual References header (space-separated Message-IDs). Normally set automatically via replyToMessageId.")
+    },
+    async (params) => {
+      return handleTool(config, async (gmail: gmail_v1.Gmail) => {
+        let raw = params.raw
+        const currentDraft = await gmail.users.drafts.get({ userId: 'me', id: params.id, format: 'full' })
+        const { payload } = currentDraft.data.message ?? {}
 
-  //       if (currentDraft.data.message?.threadId && !params.threadId) params.threadId = currentDraft.data.message.threadId
-  //       if (!params.to) params.to = formatEmailList(findHeader(payload?.headers || [], 'to'))
-  //       if (!params.cc) params.cc = formatEmailList(findHeader(payload?.headers || [], 'cc'))
-  //       if (!params.bcc) params.bcc = formatEmailList(findHeader(payload?.headers || [], 'bcc'))
-  //       if (!params.subject) params.subject = findHeader(payload?.headers || [], 'subject')
-  //       if (!params.body) params.body = payload?.parts?.find(p => p.mimeType === 'text/plain')?.body?.data ?? undefined
+        if (currentDraft.data.message?.threadId && !params.threadId) params.threadId = currentDraft.data.message.threadId
+        if (!params.to) params.to = formatEmailList(findHeader(payload?.headers || [], 'to'))
+        if (!params.cc) params.cc = formatEmailList(findHeader(payload?.headers || [], 'cc'))
+        if (!params.bcc) params.bcc = formatEmailList(findHeader(payload?.headers || [], 'bcc'))
+        if (params.subject === undefined) params.subject = findHeader(payload?.headers || [], 'subject') ?? undefined
+        if (params.inReplyTo === undefined) params.inReplyTo = findHeader(payload?.headers || [], 'in-reply-to') ?? undefined
+        if (params.references === undefined) params.references = findHeader(payload?.headers || [], 'references') ?? undefined
+        if (params.body === undefined) {
+          const bodyData = findPartByMime(payload, 'text/plain')?.body?.data ?? payload?.body?.data
+          if (bodyData) params.body = Buffer.from(bodyData, 'base64url').toString('utf-8')
+          // The preserved body already contains any quoted reply history; don't let constructRawMessage re-append it.
+          params.skipQuotedContent = true
+        }
+        if (!params.attachments) {
+          const existing: { filename: string; mimeType?: string; attachmentId: string }[] = []
+          const collectAttachments = (part?: MessagePart) => {
+            if (!part) return
+            const attachmentId = part.body?.attachmentId
+            if (part.filename && attachmentId) existing.push({ filename: part.filename, mimeType: part.mimeType ?? undefined, attachmentId })
+            part.parts?.forEach(collectAttachments)
+          }
+          collectAttachments(payload)
+          const messageId = currentDraft.data.message?.id
+          if (existing.length && messageId) {
+            params.attachments = []
+            for (const att of existing) {
+              const { data: attData } = await gmail.users.messages.attachments.get({ userId: 'me', messageId, id: att.attachmentId })
+              if (attData.data) params.attachments.push({ filename: att.filename, mimeType: att.mimeType, content: attData.data })
+            }
+          }
+        }
 
-  //       if (!raw) raw = await constructRawMessage(gmail, params)
+        if (!raw) raw = await constructRawMessage(gmail, params)
 
-  //       const draftUpdateParams: DraftUpdateParams = { userId: 'me', id: params.id, requestBody: { message: { raw, id: params.id } } }
-  //       if (params.threadId && draftUpdateParams.requestBody?.message) {
-  //         draftUpdateParams.requestBody.message.threadId = params.threadId
-  //       }
+        const draftUpdateParams: DraftUpdateParams = { userId: 'me', id: params.id, requestBody: { message: { raw } } }
+        if (params.threadId && draftUpdateParams.requestBody?.message) {
+          draftUpdateParams.requestBody.message.threadId = params.threadId
+        }
 
-  //       const { data } = await gmail.users.drafts.update(draftUpdateParams)
+        const { data } = await gmail.users.drafts.update(draftUpdateParams)
 
-  //       if (data.message?.payload) {
-  //         data.message.payload = processMessagePart(
-  //           data.message.payload,
-  //           params.includeBodyHtml
-  //         )
-  //       }
+        if (data.message?.payload) {
+          data.message.payload = processMessagePart(
+            data.message.payload,
+            params.includeBodyHtml
+          )
+        }
 
-  //       return formatResponse(data)
-  //     })
-  //   }
-  // )
+        return formatResponse(data)
+      })
+    }
+  )
 
   server.tool("create_label",
     "Create a new label",
@@ -576,13 +799,16 @@ function createServer({ config }: { config?: Record<string, any> }) {
     "Get a specific message by ID with format options",
     {
       id: z.string().describe("The ID of the message to retrieve"),
+      format: z.enum(['full', 'metadata', 'minimal']).optional().describe("Gmail fetch format. 'full' (default) returns the parsed body; 'metadata' returns headers only (pair with metadataHeaders) and is far smaller; 'minimal' returns only ids/labels."),
+      metadataHeaders: z.array(z.string()).optional().describe("When format is 'metadata', restrict the returned headers to these names, e.g. ['Subject','Message-ID','From']."),
       includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large")
     },
     async (params) => {
       return handleTool(config, async (gmail: gmail_v1.Gmail) => {
-        const { data } = await gmail.users.messages.get({ userId: 'me', id: params.id, format: 'full' })
+        const format = params.format ?? 'full'
+        const { data } = await gmail.users.messages.get({ userId: 'me', id: params.id, format, metadataHeaders: params.metadataHeaders })
 
-        if (data.payload) {
+        if (format === 'full' && data.payload) {
           data.payload = processMessagePart(data.payload, params.includeBodyHtml)
         }
 
@@ -647,7 +873,18 @@ function createServer({ config }: { config?: Record<string, any> }) {
       bcc: z.array(z.string()).optional().describe("List of BCC recipient email addresses"),
       subject: z.string().optional().describe("The subject of the email"),
       body: z.string().optional().describe("The body of the email"),
-      includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large")
+      includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large"),
+      attachments: z.array(z.object({
+        filename: z.string().optional().describe("Attachment filename, e.g. report.pdf. Inferred from the path if omitted."),
+        mimeType: z.string().optional().describe("MIME type, e.g. application/pdf. Inferred from the filename extension if omitted."),
+        content: z.string().optional().describe("Base64-encoded file content. Provide either content or path; prefer path for large files to keep requests small."),
+        path: z.string().optional().describe("Local filesystem path for the server to read and attach. Provide either path or content."),
+        inline: z.boolean().optional().describe("Attach inline (e.g. an image referenced from HTML) rather than as a downloadable file. Defaults to false.")
+      })).optional().describe("Files to attach to the message"),
+      htmlBody: z.string().optional().describe("HTML body. When set, the message is sent as multipart/alternative; the plain-text part comes from body, or is auto-generated from the HTML when body is omitted."),
+      replyToMessageId: z.string().optional().describe("Message ID being replied to. Auto-populates In-Reply-To/References, the thread association, and a Re: subject (each overridable by the matching explicit param)."),
+      inReplyTo: z.string().optional().describe("Manual In-Reply-To header (the Message-ID being replied to). Normally set automatically via replyToMessageId."),
+      references: z.string().optional().describe("Manual References header (space-separated Message-IDs). Normally set automatically via replyToMessageId.")
     },
     async (params) => {
       return handleTool(config, async (gmail: gmail_v1.Gmail) => {
@@ -730,13 +967,16 @@ function createServer({ config }: { config?: Record<string, any> }) {
     "Get a specific thread by ID",
     {
       id: z.string().describe("The ID of the thread to retrieve"),
+      format: z.enum(['full', 'metadata', 'minimal']).optional().describe("Gmail fetch format. 'full' (default) returns parsed bodies; 'metadata' returns headers only (pair with metadataHeaders) and is far smaller; 'minimal' returns only ids/labels."),
+      metadataHeaders: z.array(z.string()).optional().describe("When format is 'metadata', restrict the returned headers to these names, e.g. ['Subject','Message-ID','From']."),
       includeBodyHtml: z.boolean().optional().describe("Whether to include the parsed HTML in the return for each body, excluded by default because they can be excessively large")
     },
     async (params) => {
       return handleTool(config, async (gmail: gmail_v1.Gmail) => {
-        const { data } = await gmail.users.threads.get({ userId: 'me', id: params.id, format: 'full' })
+        const format = params.format ?? 'full'
+        const { data } = await gmail.users.threads.get({ userId: 'me', id: params.id, format, metadataHeaders: params.metadataHeaders })
 
-        if (data.messages) {
+        if (format === 'full' && data.messages) {
           data.messages = data.messages.map(message => {
             if (message.payload) {
               message.payload = processMessagePart(message.payload, params.includeBodyHtml)
